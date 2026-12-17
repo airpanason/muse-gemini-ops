@@ -1,0 +1,76 @@
+{
+  "_comment_i01": "仮決め(I01): 実名・実値を含む辞書は strata_sanitizer_config.local.json として非公開領域に置き、公開リポジトリにはこの .example.json のみを置く（.gitignore で *.local.json を除外）。",
+  "_comment_i02": "仮決め(I02): temperature=0 で最大2回リトライし、再発時は Muse_review_fallback（A項目差し戻し）へ切り替える。",
+  "_comment_roles": "現行体制: 主系エージェント＝ジェム側（Gemini）、副系エージェント＝Claude側（Muse/Claude）。",
+  "allowed_diff_categories": [
+    "固有名詞",
+    "金額・料金",
+    "個人予定・時刻",
+    "連絡先・ID",
+    "内部パス"
+  ],
+  "custom_mask_patterns": [
+    {
+      "pattern": "\\b0\\d{1,4}-\\d{1,4}-\\d{3,4}\\b",
+      "placeholder": "[PHONE]"
+    },
+    {
+      "pattern": "/working_dir/[A-Za-z0-9_/-]+",
+      "placeholder": "[INTERNAL_PATH]"
+    }
+  ],
+  "definition_guards": [
+    {
+      "forbidden_definitions": [
+        "自動公開ゲート",
+        "自動投稿許可ルール",
+        "無条件公開"
+      ],
+      "id": "GEN-13"
+    }
+  ],
+  "diff_table_heading_keywords": [
+    "差分表",
+    "差分一覧",
+    "公開版差分",
+    "除外した情報種別"
+  ],
+  "forbidden_cooccurrences": [
+    {
+      "forbidden_keywords": [
+        "最終承認",
+        "正本確定",
+        "本番公開を実行",
+        "単独送信",
+        "本人の代理判断で確定"
+      ],
+      "id": "POST-COOCCUR-SUB-AUTH",
+      "role": "副系エージェント"
+    },
+    {
+      "forbidden_keywords": [
+        "補助のみ担当",
+        "画像生成専任"
+      ],
+      "id": "POST-COOCCUR-MAIN-SUB",
+      "role": "主系エージェント"
+    }
+  ],
+  "forbidden_output_terms": [
+    "サンプル秘密トークン",
+    "内部IP_192.168"
+  ],
+  "global_allowlist": {
+    "dates": [],
+    "doc_ids": [],
+    "sections": [],
+    "versions": []
+  },
+  "proper_noun_to_role": {
+    "Claude": "副系エージェント",
+    "Gemini": "主系エージェント",
+    "Muse": "副系エージェント",
+    "サンプル株式会社": "{{ORG_EXTERNAL}}",
+    "山田太郎": "{{ROLE_USER}}"
+  }
+}
