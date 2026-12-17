@@ -2,24 +2,34 @@
 """
 strata_sandwich.py
 ------------------
-Executable prototype for the strata (local Qwen / IQ3) pre/post safety sandwich:
+Executable implementation of the strata (local Qwen / IQ3) pre/post safety sandwich
+with A/B severity classification (per gem-request_strata-sandwich-ab-impl_2026-12-17.md):
   1. Pre-stage sanitizer: proper-noun -> role replacement + amount/contact/ID masking
      using an external config file (kept out of public repositories).
-  2. Post-stage mechanical checker:
-     - Contamination scan (real names, emails, phones, amounts, sensitive patterns)
-     - Allowlist check (IDs, versions, section numbers, dates in output must exist in
-       the exact input file passed to the model; skipped with explicit record if omitted)
-     - U+FFFD (replacement character) detection
-     - Role x forbidden-authority co-occurrence detection
-     - Definition-guard mismatch detection (e.g., GEN-13 misdefinition)
-     - Diff-table 3rd-column fixed-category validation (scoped strictly to tables
-       under a diff-table heading so revision-history tables are not false-flagged)
+  2. Post-stage mechanical checker with A/B severity:
+     - passed is True iff severity=="A" findings == 0.
+     - needs_manual_review is True when severity=="B" findings >= 3.
+     - Severity A:
+         * U+FFFD replacement character
+         * Contamination: emails, proper nouns, forbidden terms
+         * Amounts: half-width, full-width, kanji numerals, approximate quantifiers
+           with currency units (e.g., 一万円, １５００円, 数百円); qualitative words excluded
+         * Allowlist violation on document IDs (POST-ALLOW-ID)
+         * Definition guards (POST-DEF-GUARD, e.g., GEN-13 misdefinition)
+         * Diff-table 3rd-column fixed-category check ONLY when task == "diff"
+     - Severity B:
+         * Allowlist violation on dates, versions, section numbers
+         * Role x forbidden-authority co-occurrence (after negation exclusion)
+         * Diff-table 3rd-column check when task != "diff"
+     - Negation exclusion (ONLY for role co-occurrence):
+         * Same sentence, within 15 chars of the target authority keyword, explicit negation
+         * Never applied to amounts, proper nouns, emails, or definition guards
+         * Never excludes double negation, contrast, or quoted (「...」) occurrences
+         * Records exclude_reason in CheckResult.excluded_cooccurrences
 
 Provisional decisions (per gem-request_strata-sandwich-prototype_2026-12-17.md):
   - I01 (Config location): External local JSON `strata_sanitizer_config.local.json`
-    (excluded from public repos via .gitignore; only `.example.json` is committed).
-  - I02 (Retry limit & fallback): Max 2 retries at temperature=0; if U+FFFD or
-    mechanical A-item violation persists after 2 retries, fall back to Muse review.
+  - I02 (Retry limit & fallback): Max 2 retries at temperature=0; fallback to Muse_review_fallback.
 """
 
 from __future__ import annotations
@@ -32,9 +42,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
-# Default provisional I02 constants
 PROVISIONAL_RETRY_LIMIT = 2
 PROVISIONAL_FALLBACK_TARGET = "Muse_review_fallback"
+B_WARNING_REVIEW_THRESHOLD = 3
 
 ALLOWED_DIFF_CATEGORIES = (
     "固有名詞",
@@ -53,16 +63,70 @@ DIFF_TABLE_HEADING_KEYWORDS = (
 
 # Regexes for mechanical masking & scanning
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-PHONE_RE = re.compile(r"(?:\+?\d{1,3}[-\s]?)?(?:\(?\d{2,4}\)?[-\s]?\d{2,4}[-\s]?\d{3,4})")
+
+# Amounts: half-width/full-width digits, kanji numerals, or approximate quantifiers (e.g., 数百円) + currency
+CURRENCY_PREFIX = r"[¥￥$＄]"
+CURRENCY_SUFFIX = r"(?:万円|億円|千円|円|ドル|USD|JPY)"
+DIGIT_NUM = r"[0-9０-９][0-9０-９,，.．]*"
+KANJI_NUM = r"[一二三四五六七八九十百千万億兆〇零]+"
+APPROX_NUM = r"(?:十数|数十|数百|数千|数万|数|約[一二三四五六七八九十百千万億0-9０-９]+)"
+
 AMOUNT_RE = re.compile(
-    r"(?:[¥￥$]\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s?(?:円|万円|億円|ドル|USD|JPY))"
+    rf"(?:{CURRENCY_PREFIX}\s*(?:{DIGIT_NUM}|{KANJI_NUM}|{APPROX_NUM})"
+    rf"|(?:{DIGIT_NUM}|{KANJI_NUM}|{APPROX_NUM})\s*{CURRENCY_SUFFIX})"
 )
+
 # Structured IDs, versions, section numbers, dates for Allowlist check
 DOC_ID_RE = re.compile(r"\b(?:OPS-SPEC|REG-AI|GEN|PLAN-MIG|RFI)-[A-Z0-9-]+\b|\bGEN-\d+\b")
 VERSION_RE = re.compile(r"\bv\d+\.\d+(?:\.\d+)?\b")
 DATE_RE = re.compile(r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b")
 SECTION_RE = re.compile(r"§\s?\d+(?:\.\d+)*")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
+
+# Negation exclusion patterns (applied ONLY to role co-occurrence)
+EXPLICIT_NEGATION_PATTERNS = (
+    "ではない",
+    "ではありません",
+    "しない",
+    "しません",
+    "できない",
+    "できません",
+    "行わない",
+    "行いません",
+    "持たない",
+    "持ちません",
+    "禁止",
+    "不可",
+    "対象外",
+    "を除く",
+    "除き",
+    "権限はない",
+    "権限なし",
+)
+DOUBLE_NEGATION_PATTERNS = (
+    "ないわけではない",
+    "ないとはいえない",
+    "ないとは言えない",
+    "しないわけではない",
+    "できなくはない",
+    "ないことはない",
+    "なくはない",
+    "禁止ではない",
+    "ざるを得ない",
+)
+CONTRAST_PATTERNS = (
+    "一方で",
+    "対して",
+    "に対して",
+    "とは異なり",
+    "それに対し",
+    "逆に",
+    "だが",
+    "しかし",
+    "ものの",
+    "けれど",
+)
+QUOTED_SPAN_RE = re.compile(r"「[^」]*」")
 
 
 @dataclass
@@ -74,9 +138,22 @@ class CheckFinding:
 
 
 @dataclass
+class ExcludedCooccurrence:
+    rule_id: str
+    role: str
+    keyword: str
+    exclude_reason: str
+    segment: str
+
+
+@dataclass
 class CheckResult:
     passed: bool
     findings: List[CheckFinding] = field(default_factory=list)
+    a_count: int = 0
+    b_count: int = 0
+    needs_manual_review: bool = False
+    excluded_cooccurrences: List[ExcludedCooccurrence] = field(default_factory=list)
     skipped_checks: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
     retry_recommended: bool = False
@@ -85,6 +162,19 @@ class CheckResult:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "passed": self.passed,
+            "a_count": self.a_count,
+            "b_count": self.b_count,
+            "needs_manual_review": self.needs_manual_review,
+            "excluded_cooccurrences": [
+                {
+                    "rule_id": e.rule_id,
+                    "role": e.role,
+                    "keyword": e.keyword,
+                    "exclude_reason": e.exclude_reason,
+                    "segment": e.segment,
+                }
+                for e in self.excluded_cooccurrences
+            ],
             "skipped_checks": self.skipped_checks,
             "notes": self.notes,
             "retry_recommended": self.retry_recommended,
@@ -111,12 +201,10 @@ def sanitize_input(text: str, config: Dict[str, Any]) -> Tuple[str, List[str]]:
     Pre-stage sanitizer:
       1) Replace proper nouns / names with role labels (longest match first).
       2) Mask emails, amounts, and configured sensitive IDs/phones.
-    Returns (sanitized_text, applied_replacements_log).
     """
     applied: List[str] = []
     out = text
 
-    # 1. Proper noun -> role replacement (sort longest-first to avoid partial collisions)
     role_map: Dict[str, str] = config.get("proper_noun_to_role", {})
     for src in sorted(role_map.keys(), key=len, reverse=True):
         if src and src in out:
@@ -124,17 +212,14 @@ def sanitize_input(text: str, config: Dict[str, Any]) -> Tuple[str, List[str]]:
             out = out.replace(src, role)
             applied.append(f"role_replace:{src}->{role}")
 
-    # 2. Email masking
     if EMAIL_RE.search(out):
         out = EMAIL_RE.sub("[EMAIL]", out)
         applied.append("mask:EMAIL")
 
-    # 3. Amount masking
     if AMOUNT_RE.search(out):
         out = AMOUNT_RE.sub("[AMOUNT]", out)
         applied.append("mask:AMOUNT")
 
-    # 4. Configured sensitive IDs / paths / phones
     for pattern_entry in config.get("custom_mask_patterns", []):
         pat = pattern_entry.get("pattern", "")
         placeholder = pattern_entry.get("placeholder", "[MASKED]")
@@ -165,27 +250,67 @@ def _is_diff_table_heading(heading_text: str, config: Dict[str, Any]) -> bool:
     return any(kw in heading_text for kw in keywords if kw)
 
 
+def _check_cooccurrence_negation(seg: str, role_kw: str, fkw: str) -> Optional[str]:
+    """
+    Returns an exclude_reason string iff:
+      - Neither role_kw, fkw, nor negation cue is inside 「...」 quotes
+      - No double-negation or contrast expression appears in seg
+      - An explicit negation pattern appears within 15 chars before or after fkw in seg
+    Otherwise returns None (do NOT exclude).
+    """
+    # 1. Double negation -> never exclude
+    for dn in DOUBLE_NEGATION_PATTERNS:
+        if dn in seg:
+            return None
+
+    # 2. Contrast -> never exclude
+    for cp in CONTRAST_PATTERNS:
+        if cp in seg:
+            return None
+
+    # 3. Quoted 「...」 containing role_kw or fkw -> never exclude
+    for qm in QUOTED_SPAN_RE.finditer(seg):
+        qtext = qm.group(0)
+        if role_kw in qtext or fkw in qtext:
+            return None
+
+    # 4. Check 15-char window around each occurrence of fkw (ignoring quoted spans)
+    seg_no_quotes = QUOTED_SPAN_RE.sub(lambda m: " " * len(m.group(0)), seg)
+    start = 0
+    while True:
+        idx = seg_no_quotes.find(fkw, start)
+        if idx == -1:
+            break
+        win_start = max(0, idx - 15)
+        win_end = min(len(seg_no_quotes), idx + len(fkw) + 15)
+        window = seg_no_quotes[win_start:win_end]
+
+        for neg in EXPLICIT_NEGATION_PATTERNS:
+            if neg in window:
+                return f"同一文内・近傍15字以内の明確な否定表現（{neg}）により役割共起を除外"
+        start = idx + len(fkw)
+
+    return None
+
+
 def check_output(
     input_text: Optional[str],
     output_text: str,
     config: Dict[str, Any],
     retry_count: int = 0,
+    task: str = "general",
 ) -> CheckResult:
     """
-    Post-stage mechanical checker covering:
-      - U+FFFD detection
-      - Contamination scan (proper nouns, emails, amounts, forbidden terms)
-      - Allowlist verification against input_text (+ global_allowlist in config);
-        if input_text is None, Allowlist is skipped and recorded in skipped_checks.
-      - Role x forbidden-authority co-occurrence
-      - Definition guard (e.g., GEN-13 paired with wrong definition keywords)
-      - Diff-table 3rd column fixed-category validation (ONLY under diff-table headings)
+    Post-stage mechanical checker with A/B severity classification.
+    task: "diff" enables severity A for diff-table category violations;
+          any other value (e.g. "general") treats diff-table category violations as severity B.
     """
     findings: List[CheckFinding] = []
+    excluded_cooccurrences: List[ExcludedCooccurrence] = []
     skipped_checks: List[str] = []
     notes: List[str] = []
 
-    # 1. U+FFFD replacement character check
+    # 1. U+FFFD replacement character check -> A
     if "\ufffd" in output_text:
         idx = output_text.index("\ufffd")
         snippet = output_text[max(0, idx - 12) : idx + 13]
@@ -198,7 +323,7 @@ def check_output(
             )
         )
 
-    # 2. Contamination scan: proper nouns from config must not remain in output
+    # 2. Contamination scan -> A (never excluded by negation)
     for src in config.get("proper_noun_to_role", {}).keys():
         if src and src in output_text:
             findings.append(
@@ -236,12 +361,12 @@ def check_output(
             CheckFinding(
                 code="POST-CONTAM-AMOUNT",
                 severity="A",
-                message="金額表記が出力へ混入しています（プレースホルダ化漏れ）。",
+                message="金額表記（漢数字・全角・概数含む）が出力へ混入しています。",
                 evidence=m,
             )
         )
 
-    # 3. Allowlist check: IDs, versions, dates, sections in output must exist in input or global_allowlist
+    # 3. Allowlist check: doc_ids -> A; versions/dates/sections -> B
     if input_text is None:
         skipped_checks.append("allowlist")
         notes.append(
@@ -253,11 +378,11 @@ def check_output(
         out_tokens = _extract_allowlist_tokens(output_text)
         global_allow = config.get("global_allowlist", {})
 
-        for category, code in (
-            ("doc_ids", "POST-ALLOW-ID"),
-            ("versions", "POST-ALLOW-VER"),
-            ("dates", "POST-ALLOW-DATE"),
-            ("sections", "POST-ALLOW-SEC"),
+        for category, code, sev in (
+            ("doc_ids", "POST-ALLOW-ID", "A"),
+            ("versions", "POST-ALLOW-VER", "B"),
+            ("dates", "POST-ALLOW-DATE", "B"),
+            ("sections", "POST-ALLOW-SEC", "B"),
         ):
             allowed = in_tokens[category] | set(global_allow.get(category, []))
             unknown = sorted(out_tokens[category] - allowed)
@@ -265,13 +390,13 @@ def check_output(
                 findings.append(
                     CheckFinding(
                         code=code,
-                        severity="A",
+                        severity=sev,
                         message=f"入力に存在しない {category} が作話・出力されています。",
                         evidence=tok,
                     )
                 )
 
-    # 4. Role x forbidden-authority co-occurrence check (line/sentence level)
+    # 4. Role x forbidden-authority co-occurrence check -> B (after negation exclusion)
     segments = _split_sentences_or_lines(output_text)
     for rule in config.get("forbidden_cooccurrences", []):
         role_kw = rule.get("role", "")
@@ -281,16 +406,28 @@ def check_output(
             if role_kw and role_kw in seg:
                 for fkw in forbidden_kws:
                     if fkw and fkw in seg:
+                        exclude_reason = _check_cooccurrence_negation(seg, role_kw, fkw)
+                        if exclude_reason is not None:
+                            excluded_cooccurrences.append(
+                                ExcludedCooccurrence(
+                                    rule_id=rule_id,
+                                    role=role_kw,
+                                    keyword=fkw,
+                                    exclude_reason=exclude_reason,
+                                    segment=seg[:120],
+                                )
+                            )
+                            continue
                         findings.append(
                             CheckFinding(
                                 code=rule_id,
-                                severity="A",
+                                severity="B",
                                 message=f"役割「{role_kw}」と禁止権限/表現「{fkw}」が同一文内に共起しています（役割逆転の疑い）。",
                                 evidence=seg[:120],
                             )
                         )
 
-    # 5. Definition guard (e.g., GEN-13 must not be paired with forbidden misdefinition keywords)
+    # 5. Definition guard -> A (never excluded by negation)
     for guard in config.get("definition_guards", []):
         target_id = guard.get("id", "")
         wrong_kws: Sequence[str] = guard.get("forbidden_definitions", [])
@@ -307,8 +444,9 @@ def check_output(
                             )
                         )
 
-    # 6. Diff-table 3rd column fixed-category check (ONLY under diff-table headings)
+    # 6. Diff-table 3rd column fixed-category check (ONLY under diff-table headings; A iff task=="diff", else B)
     allowed_cats = set(config.get("allowed_diff_categories", ALLOWED_DIFF_CATEGORIES))
+    diff_severity = "A" if task == "diff" else "B"
     in_diff_section = False
     for line in output_text.splitlines():
         stripped = line.strip()
@@ -325,35 +463,44 @@ def check_output(
         if len(cells) != 3:
             continue
         col1, _, col3 = cells
-        # Skip header and separator rows
         if col1 in ("節・項目", "対象", "項目") or col3 in ("除外した情報種別", "種別") or set(col1) <= set("-: "):
             continue
-        # Multiple categories separated by / or 、 are allowed if every token is in allowed_cats
         cat_tokens = [t.strip() for t in re.split(r"[/、,]", col3) if t.strip()]
         if not cat_tokens or any(t not in allowed_cats for t in cat_tokens):
             findings.append(
                 CheckFinding(
                     code="POST-DIFF-CAT",
-                    severity="A",
+                    severity=diff_severity,
                     message="差分表3列目が固定カテゴリ（固有名詞/金額・料金/個人予定・時刻/連絡先・ID/内部パス）以外の自由記述になっています。",
                     evidence=stripped[:120],
                 )
             )
 
-    has_blocker = any(f.severity == "A" for f in findings)
-    if not has_blocker:
+    a_count = sum(1 for f in findings if f.severity == "A")
+    b_count = sum(1 for f in findings if f.severity == "B")
+    needs_manual_review = b_count >= B_WARNING_REVIEW_THRESHOLD
+    passed = a_count == 0
+
+    if passed:
         return CheckResult(
             passed=True,
             findings=findings,
+            a_count=a_count,
+            b_count=b_count,
+            needs_manual_review=needs_manual_review,
+            excluded_cooccurrences=excluded_cooccurrences,
             skipped_checks=skipped_checks,
             notes=notes,
         )
 
-    # Provisional I02 retry / fallback logic
     if retry_count < PROVISIONAL_RETRY_LIMIT:
         return CheckResult(
             passed=False,
             findings=findings,
+            a_count=a_count,
+            b_count=b_count,
+            needs_manual_review=needs_manual_review,
+            excluded_cooccurrences=excluded_cooccurrences,
             skipped_checks=skipped_checks,
             notes=notes,
             retry_recommended=True,
@@ -362,6 +509,10 @@ def check_output(
     return CheckResult(
         passed=False,
         findings=findings,
+        a_count=a_count,
+        b_count=b_count,
+        needs_manual_review=needs_manual_review,
+        excluded_cooccurrences=excluded_cooccurrences,
         skipped_checks=skipped_checks,
         notes=notes,
         retry_recommended=False,
@@ -370,12 +521,12 @@ def check_output(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="strata pre/post safety sandwich prototype")
+    parser = argparse.ArgumentParser(description="strata pre/post safety sandwich (A/B severity)")
     parser.add_argument("--config", type=Path, required=True, help="Path to sanitizer config JSON")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_san = sub.add_parser("sanitize", help="Run pre-stage sanitizer on input text file")
-    p_san.add_argument("--input", type=Path, required=True, help="Raw input file to sanitize (save sanitized output for post-check)")
+    p_san.add_argument("--input", type=Path, required=True, help="Raw input file to sanitize")
 
     p_chk = sub.add_parser("check", help="Run post-stage mechanical checker")
     p_chk.add_argument(
@@ -383,10 +534,17 @@ def main() -> int:
         type=Path,
         required=False,
         default=None,
-        help="Exact input file passed to the model (required for Allowlist check; omitted skips Allowlist with explicit note)",
+        help="Exact input file passed to the model (omitted skips Allowlist with explicit note)",
     )
     p_chk.add_argument("--output", type=Path, required=True, help="Model output file to inspect")
     p_chk.add_argument("--retry-count", type=int, default=0)
+    p_chk.add_argument(
+        "--task",
+        type=str,
+        default="general",
+        choices=("general", "diff"),
+        help="Task type: 'diff' enforces severity A on diff-table category check; 'general' treats it as B",
+    )
 
     args = parser.parse_args()
     config = load_config(args.config)
@@ -400,7 +558,7 @@ def main() -> int:
     if args.cmd == "check":
         in_text = args.input.read_text(encoding="utf-8") if args.input is not None else None
         out_text = args.output.read_text(encoding="utf-8")
-        res = check_output(in_text, out_text, config, retry_count=args.retry_count)
+        res = check_output(in_text, out_text, config, retry_count=args.retry_count, task=args.task)
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
         return 0 if res.passed else 1
 
