@@ -103,3 +103,12 @@ flowchart LR
 - 本リポジトリは執筆時点の個人運用の記録を一般化したものであり、特定の環境での動作を保証しません
 - 各自の環境・契約・法令に合わせて、境界と上限を決めてから使ってください
 - サンプル中の名称・数値・フォルダ名はすべてダミーです（`<your-...>` 形式のプレースホルダを自分の値に置き換えてください）
+
+## 運用仕様書 公開版 v2.0（2026-12-17）
+
+内容は次のとおり。
+
+- 導入と使い方: [docs/getting-started.md](docs/getting-started.md)
+- 運用仕様書（公開版）: [docs/operations-spec-public.md](docs/operations-spec-public.md)
+- 正本 v2.0 からの差分明示: [docs/spec-v2.0-diff.md](docs/spec-v2.0-diff.md)
+- 正本確定から公開までの流れのスキル: [skills/spec-trickle-down/SKILL.md](skills/spec-trickle-down/SKILL.md)

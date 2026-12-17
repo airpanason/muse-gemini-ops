@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>muse-gemini-ops 導入と使い方</title>
+<style>body{font-family:system-ui,"Noto Sans JP",sans-serif;line-height:1.75;max-width:760px;margin:0 auto;padding:24px;color:#1a202c}code,pre{background:#f1f5f9;border-radius:6px}pre{padding:12px;overflow:auto}blockquote{border-left:4px solid #0f766e;margin:16px 0;padding:4px 16px;background:#f0fdfa}a{color:#0f766e}</style></head>
+<body>
+<h1>muse-gemini-ops 導入と使い方</h1>
+<p>2つのAIアシスタントを役割分担させて運用するためのノウハウ集です。主系AIが判断・計画・制作、副系AIが実行・実物確認、本人は最終承認を持ちます。ライセンスは CC BY 4.0 です。</p>
+<h2>一文でインストールを依頼する</h2>
+<blockquote>https://github.com/airpanason/muse-gemini-ops を clone して、skills/ 配下のスキルを自分のワークスペースに読み込ませてください。仕様書は docs/operations-spec-public.md、差分は docs/spec-v2.0-diff.md にあります。</blockquote>
+<h2>ターミナルで入れる</h2>
+<pre>git clone https://github.com/airpanason/muse-gemini-ops.git
+cd muse-gemini-ops
+ls skills/</pre>
+<h2>まず試す質問</h2>
+<blockquote>今日やるべきタスクを3つ挙げてください。うち1つは副系AIに渡す前提で、判断根拠と確認手順を分けてください。</blockquote>
+<p>主系AIが優先順位と判断根拠を示し、副系AIへ渡すタスクに実物確認の手順が付き、最終的な承認が本人に残っていれば、基本ループは回っています。</p>
+<h2>読むもの</h2>
+<ul>
+<li><a href="getting-started.md">導入と使い方（Markdown版）</a></li>
+<li><a href="operations-spec-public.md">運用仕様書（公開版）v2.0</a></li>
+<li><a href="spec-v2.0-diff.md">正本 v2.0 からの差分明示</a></li>
+<li><a href="https://github.com/airpanason/muse-gemini-ops">GitHub リポジトリ</a></li>
+</ul>
+<h2>注意</h2>
+<ul>
+<li>個人情報・認証情報を渡さない。APIキー、トークン、メールアドレス、実名、金額、個人の予定は入力しない。</li>
+<li>承認は本人。送信・公開・支払いは明示goなしに行わない。</li>
+<li>公開版は一般化したテンプレートであり、個人の運用ログ・実データは含まない。</li>
+</ul>
+</body></html>
